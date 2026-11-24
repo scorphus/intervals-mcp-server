@@ -43,6 +43,7 @@ from intervals_mcp_server.server import (  # pylint: disable=wrong-import-positi
     get_power_hr_curve,
     get_wellness_data,
     list_events,
+    set_activity_intervals,
 )
 from tests.sample_data import INTERVALS_DATA  # pylint: disable=wrong-import-position
 
@@ -199,6 +200,96 @@ def test_get_activity_intervals(monkeypatch):
     result = asyncio.run(get_activity_intervals("123"))
     assert isinstance(result, dict)
     assert "icu_intervals" in result or "icu_groups" in result
+
+
+def _fake_intervals_api(monkeypatch, put_response=None):
+    """Mock the API for set_activity_intervals and return the list of calls it receives."""
+    calls = []
+
+    async def fake_request(url, api_key=None, params=None, method="GET", data=None, **_kwargs):
+        calls.append({"url": url, "method": method, "params": params, "data": data})
+        if method == "GET":
+            return {"id": "123", "type": "Ride"}
+        return INTERVALS_DATA if put_response is None else put_response
+
+    monkeypatch.setattr("intervals_mcp_server.server.make_intervals_request", fake_request)
+    return calls
+
+
+def test_set_activity_intervals_replace_all(monkeypatch):
+    """
+    Test set_activity_intervals sends the intervals with all=true and returns the new intervals.
+    """
+    calls = _fake_intervals_api(monkeypatch)
+    intervals = [
+        {"start_index": 1139, "end_index": 1439, "type": "recovery"},
+        {"start_index": 0, "end_index": 1139, "type": "Work", "label": "Rep 1", "average_watts": 250},
+    ]
+    result = asyncio.run(set_activity_intervals("123", intervals, replace_all=True))
+    assert calls[-1] == {
+        "url": "/activity/123/intervals",
+        "method": "PUT",
+        "params": {"all": True},
+        "data": [
+            {"start_index": 0, "end_index": 1139, "type": "WORK", "label": "Rep 1"},
+            {"start_index": 1139, "end_index": 1439, "type": "RECOVERY"},
+        ],
+    }
+    assert isinstance(result, dict)
+    assert result["icu_intervals"][0]["label"] == "Rep 1"
+
+
+def test_set_activity_intervals_merge_by_default(monkeypatch):
+    """
+    Test set_activity_intervals merges (all=false) unless replace_all is given.
+    """
+    calls = _fake_intervals_api(monkeypatch)
+    asyncio.run(set_activity_intervals("123", [{"start_index": 60, "end_index": 120, "type": "WORK"}]))
+    assert calls[-1]["method"] == "PUT"
+    assert calls[-1]["params"] == {"all": False}
+    assert calls[-1]["data"] == [{"start_index": 60, "end_index": 120, "type": "WORK"}]
+
+
+def test_set_activity_intervals_rejects_bad_intervals(monkeypatch):
+    """
+    Test set_activity_intervals returns an error and sends nothing for invalid intervals.
+    """
+    calls = _fake_intervals_api(monkeypatch)
+    cases = [
+        ([], "No intervals given"),
+        (["0-60"], "Interval 1 is not an object"),
+        ([{"start_index": 0, "end_index": 60.5, "type": "WORK"}], "whole numbers"),
+        ([{"start_index": "0", "end_index": 60, "type": "WORK"}], "whole numbers"),
+        ([{"start_index": -1, "end_index": 60, "type": "WORK"}], "negative start_index"),
+        ([{"start_index": 60, "end_index": 60, "type": "WORK"}], "must end after it starts"),
+        ([{"start_index": 0, "end_index": 60, "type": "REST"}], "use WORK or RECOVERY"),
+        ([{"start_index": 0, "end_index": 60}], "use WORK or RECOVERY"),
+        ([{"start_index": 0, "end_index": 60, "type": "WORK", "label": 1}], "label that is not text"),
+        (
+            [
+                {"start_index": 100, "end_index": 200, "type": "WORK"},
+                {"start_index": 0, "end_index": 101, "type": "RECOVERY"},
+            ],
+            "Intervals 2 and 1 overlap",
+        ),
+    ]
+    for intervals, message in cases:
+        result = asyncio.run(set_activity_intervals("123", intervals))
+        assert isinstance(result, str)
+        assert result.startswith("Error")
+        assert message in result
+    assert not calls
+
+
+def test_set_activity_intervals_with_error(monkeypatch):
+    """
+    Test set_activity_intervals returns the API error message.
+    """
+    _fake_intervals_api(monkeypatch, put_response={"error": True, "message": "422 Unprocessable Entity"})
+    result = asyncio.run(
+        set_activity_intervals("123", [{"start_index": 0, "end_index": 60, "type": "WORK"}])
+    )
+    assert result == "Error setting intervals: 422 Unprocessable Entity"
 
 
 def test_add_or_update_event(monkeypatch):

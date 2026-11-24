@@ -53,6 +53,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
+from itertools import pairwise
 from typing import Any
 import json
 
@@ -442,7 +443,7 @@ async def make_intervals_request(
     api_key: str | None = None,
     params: dict[str, Any] | None = None,
     method: str = "GET",
-    data: dict[str, Any] | None = None,
+    data: dict[str, Any] | list[dict[str, Any]] | None = None,
     raw_response: bool = False,
 ) -> dict[str, Any] | list[dict[str, Any]] | str:
     """
@@ -453,7 +454,7 @@ async def make_intervals_request(
         api_key (str | None): Optional API key to use for authentication. Defaults to the global API_KEY.
         params (dict[str, Any] | None): Optional query parameters for the request.
         method (str): HTTP method to use (GET, POST, etc.). Defaults to GET.
-        data (dict[str, Any] | None): Optional data to send in the request body.
+        data (dict[str, Any] | list[dict[str, Any]] | None): Optional data to send in the request body.
 
     Returns:
         dict[str, Any] | list[dict[str, Any]]: The parsed JSON response from the API, or an error dict.
@@ -804,6 +805,115 @@ async def add_activity_message(
         return "Error: unexpected response when adding message."
 
     return result
+
+
+def _interval_payload(intervals: list[dict[str, Any]]) -> list[dict[str, Any]] | str:
+    """Check the intervals given to set_activity_intervals and build the request body.
+
+    Returns the body, or an error message starting with "Error".
+    """
+    if not intervals:
+        return "Error: No intervals given."
+    numbered: list[tuple[int, dict[str, Any]]] = []
+    for number, interval in enumerate(intervals, start=1):
+        if not isinstance(interval, dict):
+            return f"Error: Interval {number} is not an object."
+        start, end = interval.get("start_index"), interval.get("end_index")
+        if not (isinstance(start, int) and isinstance(end, int)) or bool in (type(start), type(end)):
+            return f"Error: Interval {number} needs whole numbers for start_index and end_index, got {start!r} and {end!r}."
+        if start < 0:
+            return f"Error: Interval {number} has a negative start_index ({start})."
+        if end <= start:
+            return f"Error: Interval {number} must end after it starts, got start_index {start} and end_index {end}."
+        kind = interval.get("type")
+        if not isinstance(kind, str) or kind.upper() not in ("WORK", "RECOVERY"):
+            return f"Error: Interval {number} has type {kind!r}; use WORK or RECOVERY."
+        label = interval.get("label")
+        if label is not None and not isinstance(label, str):
+            return f"Error: Interval {number} has a label that is not text: {label!r}."
+        item: dict[str, Any] = {"start_index": start, "end_index": end, "type": kind.upper()}
+        if label is not None:
+            item["label"] = label
+        numbered.append((number, item))
+    numbered.sort(key=lambda pair: pair[1]["start_index"])
+    for (number_a, a), (number_b, b) in pairwise(numbered):
+        if b["start_index"] < a["end_index"]:
+            return (
+                f"Error: Intervals {number_a} and {number_b} overlap: interval {number_a} ends at "
+                f"{a['end_index']} and interval {number_b} starts at {b['start_index']}."
+            )
+    return [item for _, item in numbered]
+
+
+@mcp.tool()
+async def set_activity_intervals(
+    activity_id: str,
+    intervals: list[dict[str, Any]],
+    replace_all: bool = False,
+    api_key: str | None = None,
+) -> dict | str:
+    """Set the intervals of a completed activity on Intervals.icu.
+
+    Use it to mark the real work and recovery parts of a session, for example
+    when the automatic interval detection split it wrongly.
+
+    Args:
+        activity_id: The Intervals.icu activity ID
+        intervals: The intervals, each an object with:
+            start_index: where the interval starts (integer, 0 or more)
+            end_index: where it ends, not included: an interval 0..1139 covers
+                positions 0 to 1138, and the next one may start at 1139
+            type: "WORK" or "RECOVERY" (any case)
+            label: a name for the interval (optional)
+          Other keys are ignored, so intervals from get_activity_intervals can
+          be passed back as they are. Intervals must not overlap each other.
+        replace_all: If True, every existing interval of the activity is
+            discarded and only the given ones remain. If False (the default),
+            the given intervals are merged into the existing ones.
+        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
+
+    start_index and end_index are positions in the activity's data streams,
+    NOT seconds. They are the same numbers get_activity_intervals shows as
+    start_index/end_index. Pauses and missing samples make a position smaller
+    than the seconds since the start, and samples can be missing in an
+    activity with no pauses at all: an interval can end at position 1133 and
+    second 1139. Take positions from get_activity_intervals rather than
+    working them out from a time of day or from elapsed time.
+
+    Intervals.icu computes everything else for each interval by itself: times,
+    distance, power, heart rate, pace, cadence, load and the like, as well as
+    the interval groups (`icu_groups`).
+
+    Returns:
+        The activity's intervals after the change, in the same shape as
+        get_activity_intervals, or an error message starting with "Error".
+        Nothing is sent when the intervals do not pass the checks above.
+    """
+    payload = _interval_payload(intervals)
+    if isinstance(payload, str):
+        return payload
+
+    activity_details = await get_activity_details(activity_id, api_key)
+    if isinstance(activity_details, str):
+        return activity_details
+
+    result = await make_intervals_request(
+        url=f"/activity/{activity_id}/intervals",
+        api_key=api_key,
+        params={"all": replace_all},
+        method="PUT",
+        data=payload,
+    )
+
+    if isinstance(result, dict) and "error" in result:
+        return f"Error setting intervals: {result.get('message', 'Unknown error')}"
+
+    if not isinstance(result, dict) or not any(
+        key in result for key in ["icu_intervals", "icu_groups"]
+    ):
+        return f"Error: unexpected response when setting intervals for activity {activity_id}."
+
+    return transform_activity_intervals(result, activity_details.get("type", ""))
 
 
 @mcp.tool()

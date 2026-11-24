@@ -78,6 +78,7 @@ Replace `/path/to/intervals-mcp-server` with the actual path on your system.
 - `get_activity_intervals` — interval/lap data with formatted paces and power
 - `get_activity_messages` — comments and notes on an activity
 - `add_activity_message` — add a comment to an activity
+- `set_activity_intervals` — set an activity's work and recovery intervals, merged into or replacing the existing ones
 
 ### Events & Workouts
 - `list_events` — list calendar events in a date range
